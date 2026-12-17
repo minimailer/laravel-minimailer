@@ -17,7 +17,7 @@ updates:
     # Same 7-day hold as config.policy.cooldown in composer.json, with the
     # same exemption for the package's own vendor namespace.
     cooldown:
-      default-days: 7
+      default-days: 5
       exclude:
         - "minimailer/*"
     labels:
