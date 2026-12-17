@@ -1,71 +1,125 @@
 name: dependabot-auto-merge
-on: pull_request_target
+on: pull_request
 
-# pull_request_target runs with write permissions, but this workflow never
-# checks out or executes PR code — it only reads metadata, waits on the PR's
-# own check runs, and enables auto-merge.
-
-# An explicit permissions block sets every unlisted scope to none. The wait
-# steps list the PR's check runs, which needs checks: read (403 without it).
 permissions:
-  pull-requests: write
-  contents: write
-  checks: read
+  contents: read
 
 jobs:
-  dependabot:
+  # On pull_request this file is read from the PR's merge commit, so an update
+  # that changes it (e.g. a fetch-metadata bump) would run the new action with
+  # the write token of the merge job, including any `pre:` step. This job holds
+  # no write permission and runs no third-party action: it compares this file
+  # between the PR base and the merge commit, both fixed for this run, and the
+  # merge job is skipped when they differ. Such updates are merged by hand.
+  guard:
     runs-on: ubuntu-latest
-    # The wait steps block on the full OS x PHP test matrix, which can run
-    # well past 5 minutes.
-    timeout-minutes: 30
+    timeout-minutes: 5
     if: ${{ github.actor == 'dependabot[bot]' }}
+    outputs:
+      unchanged: ${{ steps.compare.outputs.unchanged }}
     steps:
+      - name: Compare this workflow with the base branch
+        id: compare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          RUN_SHA: ${{ github.sha }}
+          FILE: .github/workflows/dependabot-auto-merge.yml
+        run: |
+          set -euo pipefail
+          base=$(gh api "repos/$REPO/contents/$FILE?ref=$BASE_SHA" --jq .sha)
+          now=$(gh api "repos/$REPO/contents/$FILE?ref=$RUN_SHA" --jq .sha)
+          if [ -n "$base" ] && [ "$base" = "$now" ]; then
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::This update changes $FILE; merge it manually after review."
+            echo "unchanged=false" >> "$GITHUB_OUTPUT"
+          fi
 
+  dependabot:
+    needs: guard
+    if: ${{ needs.guard.outputs.unchanged == 'true' }}
+    runs-on: ubuntu-latest
+    # The gates include the full OS x PHP test matrix, which can run well past
+    # 5 minutes. The wait below gives up after 30 minutes.
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
       - name: Dependabot metadata
         id: metadata
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           github-token: "${{ secrets.GITHUB_TOKEN }}"
 
-      # tests.yml is a 24-job matrix, so match by regexp instead of a single
-      # check name. All matrix job names start with "PHP ".
-      - name: Wait for the tests matrix to succeed
-        uses: lewagon/wait-on-check-action@369769072fe522a3a8a85c03c96af1e5242a1994 # v1.9.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          check-regexp: 'PHP .*'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          wait-interval: 20
-          allowed-conclusions: success
-
-      - name: Wait for Pint to succeed
-        uses: lewagon/wait-on-check-action@369769072fe522a3a8a85c03c96af1e5242a1994 # v1.9.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          check-name: Pint
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          wait-interval: 20
-          allowed-conclusions: success
-
-      # Composer updates must also clear the malware/advisory audit before they
-      # are allowed to merge on their own.
-      - name: Wait for the Composer security audit to succeed
-        uses: lewagon/wait-on-check-action@369769072fe522a3a8a85c03c96af1e5242a1994 # v1.9.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          check-name: Malware & advisory audit
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          wait-interval: 20
-          allowed-conclusions: success
-
-      # Repository auto-merge is off and main has no required status checks,
-      # so merge directly once every gate above has passed. --match-head-commit
-      # refuses the merge if the PR head moved after the checks were read.
-      # Squash keeps main's history linear under the branch ruleset.
-      - name: Merge semver-minor and semver-patch updates
+      # Gate auto-merge on the tests matrix, Pint and the Composer malware and
+      # advisory audit, then merge.
+      #
+      # main's ruleset requires signed commits and linear history but has NO
+      # required status checks, so it alone won't keep a failing update out.
+      # We gate here instead: for each of the three workflows, wait until there
+      # is at least one pull_request run for this PR's head branch and SHA,
+      # none still running, and only merge if all of them succeeded. Only
+      # pull_request runs count: they test the PR merged with main, and a push
+      # run on the Dependabot branch can appear later than the API shows it.
+      # Only semver-minor and semver-patch updates are auto-merged; majors
+      # require manual review.
+      - name: Auto-merge minor/patch updates after the gates pass
         if: ${{ contains(fromJSON('["version-update:semver-minor", "version-update:semver-patch"]'), steps.metadata.outputs.update-type) }}
-        run: gh pr merge --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gates="tests.yml quality.yml composer-security.yml"
+          deadline=$((SECONDS + 1800))
+          ok=false
+          while :; do
+            ready=true
+            failed=0
+            for wf in $gates; do
+              # A failed API call (rate limit, network) is retried on the next
+              # pass instead of ending the job.
+              if ! runs=$(gh run list --repo "$REPO" --workflow "$wf" --commit "$HEAD_SHA" \
+                            --branch "$HEAD_REF" --event pull_request \
+                            --limit 100 --json status,conclusion); then
+                echo "could not list ${wf} runs; retrying…"
+                ready=false
+                continue
+              fi
+              total=$(printf '%s' "$runs" | jq 'length')
+              pending=$(printf '%s' "$runs" | jq '[.[] | select(.status != "completed")] | length')
+              if [ "$total" -eq 0 ] || [ "$pending" -gt 0 ]; then
+                echo "waiting for ${wf} (runs=${total}, pending=${pending})…"
+                ready=false
+                continue
+              fi
+              bad=$(printf '%s' "$runs" | jq '[.[] | select(.conclusion != "success")] | length')
+              failed=$((failed + bad))
+            done
+            if [ "$ready" = "true" ]; then
+              [ "$failed" -eq 0 ] && ok=true
+              break
+            fi
+            # The deadline is checked after a full pass, so a gate that finishes
+            # during the last wait is still seen.
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              break
+            fi
+            sleep 60
+          done
+          if [ "$ok" != "true" ]; then
+            echo "::error::A gate did not pass for ${HEAD_SHA}; not auto-merging."
+            exit 1
+          fi
+          # Repository auto-merge is off, so merge directly. --match-head-commit
+          # refuses the merge if Dependabot rebased the PR after we validated
+          # HEAD_SHA, so we never merge an untested head. Squash keeps main's
+          # history linear under the branch ruleset.
+          gh pr merge --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
