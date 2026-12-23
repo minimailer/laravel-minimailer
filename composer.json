@@ -83,6 +83,10 @@
             "cooldown": {
                 "period": "5 days",
                 "ignore": {
+                    "league/commonmark": {
+                        "constraint": "2.11.1",
+                        "reason": "advisory fix released on 2026-12-22, inside the cooldown; this entry can go after 2026-12-27"
+                    },
                     "minimailer/*": "own vendor namespace (Packagist vendor names are owned)"
                 }
             }
